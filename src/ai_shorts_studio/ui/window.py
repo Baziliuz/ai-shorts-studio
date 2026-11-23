@@ -32,6 +32,7 @@ class Window(QMainWindow):
         super().__init__()
         self.data_dir,self.cache_dir = Path(data_dir),Path(cache_dir)
         self.project,self.store = None,None
+        self.redub_plan = None
         self.history = History()
         self.worker,self.renderer = None,None
         self.on_complete = self.on_failed = None
@@ -81,6 +82,7 @@ class Window(QMainWindow):
         self.button('Предложения моментов',self.review_moments,ll)
         self.button('Подготовить для ChatGPT',lambda: self.start_analysis(automatic=False, exchange=True),ll)
         self.button('Импортировать план нарезки',self.import_chat_plan,ll)
+        self.button('Переозвучка видео',self.open_redub,ll)
         self.button('Удалить клип',self.delete_clip,ll)
         self.info = QLabel('Импортируйте MP4, MOV, MKV или AVI.\nВсе материалы остаются на компьютере.')
         self.info.setWordWrap(True); ll.addWidget(self.info)
@@ -218,6 +220,7 @@ class Window(QMainWindow):
     def set_project(self,store,project):
         if self.store: self.store.close()
         self.store,self.project = store,project
+        self.redub_plan = None
         self.history = History(); self.save(); self.refresh()
         m = project.metadata
         tracks = '\n'.join(f"• {a['title']} ({a['codec']}, #{a['index']})" for a in m['audio']) or 'Без звука'
@@ -653,6 +656,62 @@ class Window(QMainWindow):
         self.proxy_view = False
         self.source_view = False; self.view_label.setText('Рендер · реальная компоновка и выбранный микс · до 8 секунд')
         self.player.setSource(QUrl.fromLocalFile(path)); self.player.play()
+
+    def open_redub(self):
+        if self.busy():
+            return
+        if self.project is None:
+            self.message('Сначала импортируйте видео или откройте проект.')
+            return
+
+        from ai_shorts_studio.media.redub import RedubRenderer
+        from ai_shorts_studio.ui.redub import RedubDialog
+
+        self.player.pause()
+        dialog = RedubDialog(self.project.metadata, self, plan=self.redub_plan)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.redub_plan = plan = dialog.plan
+        source = self.project.source
+        metadata = deepcopy(self.project.metadata)
+        preview_range = dialog.preview_range()
+        if preview_range is not None:
+            target = self.cache_dir / f'переозвучка-{uuid4().hex}.mp4'
+            preview_start_us = preview_range[0]
+
+            def done(path):
+                self.play_render(path)
+                position = format_timecode(preview_start_us).rstrip('0').rstrip('.')
+                self.view_label.setText(f'Предпросмотр переозвучки · в исходнике с {position}')
+        else:
+            path = Path(source)
+            suggested = self.store.path.parent / f'{path.stem} — с новой озвучкой.mp4'
+            output, _ = QFileDialog.getSaveFileName(
+                self, 'Сохранить видео с новой озвучкой', str(suggested), 'Видео MP4 (*.mp4)',
+                options=QFileDialog.Option.DontConfirmOverwrite,
+            )
+            if not output:
+                return
+            target = Path(output)
+            if not target.suffix:
+                target = target.with_suffix('.mp4')
+            if target.suffix.lower() != '.mp4':
+                self.message('Укажите имя файла с расширением .mp4.')
+                return
+            if target.exists():
+                self.message('Файл уже существует. Выберите новое имя.')
+                return
+
+            def done(path):
+                self.message(f'Видео с новой озвучкой сохранено.\n{path}')
+
+        renderer = RedubRenderer()
+        self.background(
+            lambda progress: renderer.render_redub(source, metadata, plan, target, progress,
+                                                    preview_range=preview_range),
+            done,
+            renderer,
+        )
 
     def proxy(self):
         if not self.project or self.busy(): return

@@ -6,7 +6,7 @@ concurrency:
 permissions:
   contents: read
 env:
-  INSTALLER_ARTIFACT: AIShortsStudio-0.3.0-windows-x64
+  INSTALLER_ARTIFACT: AIShortsStudio-0.3.1-windows-x64
 jobs:
   windows:
     runs-on: windows-2022

@@ -1,5 +1,5 @@
 #define AppName "AI Shorts Studio"
-#define AppVersion "0.3.0"
+#define AppVersion "0.3.1"
 [Setup]
 AppId={{347EA3F0-4920-4F49-B96A-361972E97386}
 AppName={#AppName}

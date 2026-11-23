@@ -162,11 +162,15 @@ class Renderer:
                 pixel_format, encoder = 'yuv444p', 'libx264'
         args += ['-c:v',encoder,'-pix_fmt',pixel_format,'-movflags','+faststart','-t',f'{duration:.6f}',
                  '-progress','pipe:1','-nostats','-n']
+        return self._write_mp4(args, destination, duration, progress,
+                               lambda path: validate_export(path, clip, duration, audio))
+
+    def _write_mp4(self, args, destination, duration, progress, validate):
         attempt_dir = Path(tempfile.mkdtemp(prefix='.ai-shorts-render-', dir=destination.parent))
         temporary = attempt_dir / 'result.mp4'
         try:
-            self._encode(args + [str(temporary)], attempt_dir, duration, progress)
-            validate_export(temporary, clip, duration, audio)
+            self._encode([*args, str(temporary)], attempt_dir, duration, progress)
+            validate(temporary)
             if self.cancelled.is_set():
                 raise Cancelled()
             # Atomic no-clobber publication on the same filesystem.
