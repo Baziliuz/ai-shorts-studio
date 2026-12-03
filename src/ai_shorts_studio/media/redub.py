@@ -134,8 +134,7 @@ class RedubRenderer(Renderer):
         args += ['-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', '-n']
         self.on_status('Сборка предпросмотра озвучки' if preview_range else 'Замена звука в MP4')
 
-        def validate(path):
-            result = probe(path)
+        def validate(result):
             if [track['codec'] for track in result['audio']] != ['aac']:
                 raise RuntimeError('Не удалось проверить новую аудиодорожку.')
             tolerance = max(.15, 2 / metadata['fps'])

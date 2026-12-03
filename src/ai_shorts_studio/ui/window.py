@@ -10,7 +10,7 @@ from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QSplitter,
     QPushButton,QLabel,QListWidget,QFileDialog,QMessageBox,QSlider,QDoubleSpinBox,QComboBox,
     QLineEdit,QGroupBox,QProgressBar,QScrollArea,QCheckBox,QDialog,QDialogButtonBox)
-from ai_shorts_studio.domain.model import Project,Clip,Rect,History
+from ai_shorts_studio.domain.model import Project,Clip,Rect,History,MIN_CLIP_DURATION_US
 from ai_shorts_studio.storage.project import Store
 from ai_shorts_studio.media.probe import probe,fingerprint
 from ai_shorts_studio.media.render import Renderer
@@ -214,7 +214,7 @@ class Window(QMainWindow):
     def import_done(self,source,target,result):
         metadata=result[0]
         audio={str(metadata['audio'][0]['index']):1} if metadata['audio'] else {}
-        initial=Clip('Клип 1',0,min(30_000_000,metadata['duration_us']),fps=min(30,metadata['fps']),audio=audio)
+        initial=Clip('Клип 1',0,min(MIN_CLIP_DURATION_US,metadata['duration_us']),fps=min(30,metadata['fps']),audio=audio)
         self.set_project(Store(target),Project(source,result[1],metadata,[initial]))
 
     def set_project(self,store,project):
@@ -276,11 +276,16 @@ class Window(QMainWindow):
 
     def add_clip(self):
         if not self.project or self.busy(): return
-        self.history.record(self.project)
         m = self.project.metadata
-        start = min(self.player.position()*1000,max(0,m['duration_us']-1000000)) if self.source_view else 0
+        if m['duration_us'] < MIN_CLIP_DURATION_US:
+            self.message('Для создания клипа нужно не менее 30 секунд исходного видео.')
+            return
+        self.history.record(self.project)
+        last_start = m['duration_us'] - MIN_CLIP_DURATION_US
+        start = min(self.player.position()*1000, last_start) if self.source_view else 0
         audio = {str(m['audio'][0]['index']):1.0} if m['audio'] else {}
-        self.project.clips.append(Clip(f'Клип {len(self.project.clips)+1}',start,min(start+30_000_000,m['duration_us']),fps=min(30,m['fps']),audio=audio))
+        self.project.clips.append(Clip(f'Клип {len(self.project.clips)+1}',start,start+MIN_CLIP_DURATION_US,
+                                       fps=min(30,m['fps']),audio=audio))
         self.save(); self.refresh(len(self.project.clips)-1)
 
     def setup_speech_model(self):
@@ -762,7 +767,7 @@ class Window(QMainWindow):
         self.start_export(clips, folder, selector.currentData())
 
     def start_export(self, clips, folder, preference="auto"):
-        renderer = Renderer()
+        folder = Path(folder).resolve()
         source, metadata = self.project.source, deepcopy(self.project.metadata)
         db_path = self.store.path
         channels = self.channels.isChecked()
@@ -772,15 +777,39 @@ class Window(QMainWindow):
             for clip_id in clip_ids:
                 if clip_id:
                     hooks[clip_id] = candidate.get('hook', '')
-        self.background(
-            lambda progress: export_clips(db_path, source, metadata, clips, folder, renderer, progress,
-                                          preference, cover_hooks=hooks, channels=channels),
-            self.export_done, renderer,
-        )
 
-    def export_done(self, results):
-        folder = results[0].video.parent.parent
-        self.message(f'Комплектов MP4 и JPG: {len(results)}\n\nПапка:\n{folder}')
+        def run_batch(remaining, saved=0):
+            renderer = Renderer()
+            failures = []
+
+            def done(results):
+                total = saved + len(results)
+                if self.export_done(total, folder, failures):
+                    run_batch([failure.clip for failure in failures], total)
+
+            self.background(
+                lambda progress: export_clips(db_path, source, metadata, remaining, folder, renderer, progress,
+                                              preference, cover_hooks=hooks, channels=channels,
+                                              on_failure=failures.append),
+                done, renderer,
+            )
+
+        run_batch(clips)
+
+    def export_done(self, saved, folder, failures):
+        summary = f'Комплектов MP4 и JPG: {saved}\n\nПапка:\n{folder}'
+        if not failures:
+            self.message(summary)
+            return False
+        dialog = QMessageBox(QMessageBox.Icon.Warning, 'Экспорт завершён с ошибками', summary, parent=self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setInformativeText(f'Клипов с ошибкой: {len(failures)}')
+        dialog.setDetailedText('\n\n'.join(f'{failure.clip.name}\n{failure.error}' for failure in failures))
+        retry = dialog.addButton('Повторить только неудачные', QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Close)
+        dialog.exec()
+        return dialog.clickedButton() == retry
 
     def edit_cover(self):
         clip = self.selected()

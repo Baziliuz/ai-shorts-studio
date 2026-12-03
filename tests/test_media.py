@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 import pytest
@@ -73,33 +74,71 @@ def test_export_encoder_selection(monkeypatch, nvenc, preference, expected):
     ({'video_codec': 'hevc'}, 'H.264'),
     ({'audio': [{'codec': 'opus'}]}, 'звуковой дорожки'),
 ])
-def test_verify_output_before_publish(monkeypatch, tmp_path, overrides, message):
+def test_verify_output_before_publish(overrides, message):
     clip = Clip('Экспорт', 0, 1_000_000)
     result = dict(width=720, height=1280, duration_us=1_000_000, fps=30,
                   video_codec='h264', audio=[{'codec': 'aac'}])
     result.update(overrides)
-    monkeypatch.setattr(render, 'probe', lambda path, *, strict_fps: result)
     with pytest.raises(RuntimeError, match=message):
-        render.validate_export(tmp_path / 'staged.mp4', clip, 1, audio=True)
+        render.validate_export(result, clip, 1, audio=True)
 
 def test_cancel_during_validation_preserves_previous_export(source, tmp_path, monkeypatch):
     previous = tmp_path / 'предыдущий.mp4'
     previous.write_bytes(b'confirmed')
     out = tmp_path / 'повторный.mp4'
     renderer = Renderer()
-    validate = render.validate_export
+    validate = render.validate_mp4_file
 
-    def cancel_after_validation(path, clip, duration, audio):
+    def cancel_after_validation(path, **options):
         assert path.parent.name.startswith('.ai-shorts-render-')
-        validate(path, clip, duration, audio)
+        result = validate(path, **options)
         renderer.cancel()
+        return result
 
-    monkeypatch.setattr(render, 'validate_export', cancel_after_validation)
+    monkeypatch.setattr(render, 'validate_mp4_file', cancel_after_validation)
     with pytest.raises(Cancelled):
         renderer.render(source, Clip('Клип', 0, 500_000), probe(source), out)
     assert previous.read_bytes() == b'confirmed'
     assert not out.exists()
     assert not list(tmp_path.glob('.ai-shorts-render-*'))
+
+
+@pytest.mark.parametrize(('write_output', 'code', 'message', 'runs_probe'), [
+    ("path.write_bytes(b'')", 0, 'пуст', False),
+    ('pass', 0, 'не создан', False),
+    ("path.write_bytes(b'broken')", 0, 'moov atom not found', True),
+    ("path.write_bytes(b'broken')", 3, 'Error writing trailer', False),
+])
+def test_mp4_handoff_rejects_unfinished_encoder_output(tmp_path, write_output, code, message, runs_probe):
+    script = (
+        'from pathlib import Path\n'
+        'import sys\n'
+        'path = Path(sys.argv[1])\n'
+        f'{write_output}\n'
+        "print('out_time_us=30000000\\nprogress=end', flush=True)\n"
+        f"if {code}: print('Error writing trailer', file=sys.stderr)\n"
+        f'sys.exit({code})\n'
+    )
+    destination = tmp_path / 'clip.mp4'
+    log_path = tmp_path / 'clip.log'
+    with pytest.raises(RuntimeError, match=message):
+        Renderer()._write_mp4([sys.executable, '-c', script], destination, 30,
+                              lambda _: None, lambda _: pytest.fail('Итоговый файл принят'), log_path=log_path)
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.ai-shorts-render-*'))
+    log = log_path.read_text(encoding='utf-8')
+    assert f'Код завершения: {code}' in log
+    assert ('-show_streams' in log) == runs_probe
+    if code:
+        assert '\nError writing trailer\n' in log
+
+
+def test_render_rejects_low_disk_space_before_encoding(source, tmp_path, monkeypatch):
+    metadata = probe(source)
+    monkeypatch.setattr(render.shutil, 'disk_usage', lambda _: type('DiskUsage', (), {'free': 1})())
+    with pytest.raises(RuntimeError, match='Недостаточно места на диске'):
+        Renderer().render(source, Clip('Клип', 0, 500_000), metadata, tmp_path / 'clip.mp4')
+    assert not list(tmp_path.iterdir())
 
 def test_video_and_audio_markers(tmp_path):
     """Color transition and an audio onset share t=1; measure both after trim."""

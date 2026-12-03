@@ -17,7 +17,7 @@ def test_project_edit_roundtrip(tmp_path):
     app=QApplication.instance() or QApplication([])
     data=tmp_path/'data'; cache=tmp_path/'cache'; data.mkdir(); cache.mkdir()
     window=Window(data,cache)
-    metadata=dict(duration_us=10_000_000,width=1920,height=1080,fps=30,size=1024,video_codec='h264',video_index=0,sar='1:1',rotation=0,audio=[])
+    metadata=dict(duration_us=100_000_000,width=1920,height=1080,fps=30,size=1024,video_codec='h264',video_index=0,sar='1:1',rotation=0,audio=[])
     project=Project(str(tmp_path/'missing.mp4'),'digest',metadata,[Clip('Один',0,2_000_000),Clip('Два',2_000_000,4_000_000),Clip('Три',4_000_000,8_000_000)])
     window.set_project(Store(tmp_path/'project.sqlite'),project)
     assert window.resolution.currentData()=='720x1280'
@@ -27,9 +27,9 @@ def test_project_edit_roundtrip(tmp_path):
     window.undo(False); assert window.project.clips[0].name=='Один'
     window.undo(True); assert window.project.clips[0].name=='Изменён'
     from ai_shorts_studio.domain.timecodes import clips_from_starts
-    window.append_timecode_clips(clips_from_starts('00:01\n00:09',10_000_000,3_000_000,window.selected()))
+    window.append_timecode_clips(clips_from_starts('00:01\n01:09',100_000_000,45_000_000,window.selected()))
     assert len(window.project.clips)==5 and len(window.clips.selectedItems())==2
-    assert window.store.load().clips[-1].end_us==10_000_000
+    assert window.store.load().clips[-1].end_us==100_000_000
     window.undo(False); assert len(window.project.clips)==3
     window.undo(True); assert len(window.project.clips)==5
     window.close()
@@ -58,6 +58,18 @@ def test_timecodes_dialog_validation(tmp_path):
     dialog.text.setPlainText('00:10\n00:50'); dialog.accept()
     assert dialog.result()==dialog.DialogCode.Accepted
     assert [c.start_us for c in dialog.generated]==[10_000_000,50_000_000]
+
+def test_timecodes_dialog_supports_duration_over_24_hours():
+    from ai_shorts_studio.ui.timecodes import TimecodesDialog
+    app=QApplication.instance() or QApplication([])
+    dialog=TimecodesDialog(30 * 3600 * 1_000_000, None)
+    assert dialog.length.minimum() == 30
+    dialog.length.setValue(25 * 3600)
+    dialog.text.setPlainText('02:00:00')
+    dialog.accept()
+    assert dialog.result() == dialog.DialogCode.Accepted
+    clip, = dialog.generated
+    assert clip.end_us - clip.start_us == 25 * 3600 * 1_000_000
 
 def test_analysis_dialog_and_review(tmp_path):
     from ai_shorts_studio.ui.analysis import AnalysisDialog,PublicationDialog,ReviewDialog

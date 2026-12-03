@@ -2,13 +2,13 @@
 from copy import deepcopy
 import re
 from uuid import uuid4
-from ai_shorts_studio.domain.model import Clip
+from ai_shorts_studio.domain.model import Clip, MIN_CLIP_DURATION_US
 
 _PATTERN = re.compile(r'^(\d+(?::\d{1,2}){0,2}(?:[.,]\d{1,6})?)(?:\s+(.+))?$')
 
 def clips_from_starts(text, duration_us, length_us, template=None):
-    if not isinstance(length_us, int) or length_us <= 0:
-        raise ValueError('Длительность клипа должна быть больше нуля')
+    if not isinstance(length_us, int) or length_us < MIN_CLIP_DURATION_US:
+        raise ValueError('Длительность клипа должна быть не менее 30 секунд')
     result, seen = [], set()
     for line_number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
@@ -31,6 +31,8 @@ def clips_from_starts(text, duration_us, length_us, template=None):
         start = seconds * 1_000_000 + int(fraction.ljust(6, '0') or '0')
         if start >= duration_us:
             raise ValueError(f'Строка {line_number}: начало находится за пределами записи')
+        if duration_us - start < MIN_CLIP_DURATION_US:
+            raise ValueError(f'Строка {line_number}: до конца записи осталось меньше 30 секунд')
         if start in seen:
             raise ValueError(f'Строка {line_number}: повторный таймкод {marker}')
         seen.add(start)
