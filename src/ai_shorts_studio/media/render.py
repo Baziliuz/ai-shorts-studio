@@ -6,7 +6,10 @@ import subprocess
 import tempfile
 import threading
 import time
-from ai_shorts_studio.media.probe import binary, probe, run
+from ai_shorts_studio.media.probe import binary, finish_process_log, process_log, run, validate_mp4_file
+
+MIB = 1024**2
+MIN_FREE_DURING_RENDER = 32 * MIB
 
 class Cancelled(Exception):
     pass
@@ -98,14 +101,24 @@ def choose_encoder(preference='auto'):
         return 'libx264'
     raise RuntimeError('Нет доступного кодировщика H.264 для выбранного режима')
 
-def check_space(folder, duration, width, height):
-    # Conservative workspace reserve; final encoder size depends on content.
-    needed = max(128*1024**2, int(duration * width * height * .6))
-    if shutil.disk_usage(folder).free < needed:
-        raise RuntimeError(f'Недостаточно места: требуется резерв {needed/1024**3:.1f} ГБ')
+def require_disk_space(folder, needed):
+    free = shutil.disk_usage(folder).free
+    if free < needed:
+        raise RuntimeError(f'Недостаточно места на диске: доступно {free / MIB:.1f} МБ, '
+                           f'требуется {needed / MIB:.1f} МБ ({folder})')
 
-def validate_export(path, clip, duration, audio):
-    result = probe(path, strict_fps=True)
+def check_space(folder, duration, clip, metadata):
+    # Estimate a working reserve from the output profile and the source bitrate.
+    # The encoder may exceed this estimate on complex scenes, so also monitor free space during encoding.
+    output_rate = clip.width * clip.height * clip.fps / 50
+    source_rate = metadata.get('size', 0) * 1e6 / metadata['duration_us']
+    if source_rate:
+        output_rate = min(output_rate, source_rate * 2)
+    audio_rate = 192_000 / 8 if clip.audio else 0
+    needed = max(128 * MIB, int(duration * (output_rate + audio_rate)))
+    require_disk_space(folder, needed)
+
+def validate_export(result, clip, duration, audio):
     if (result['width'], result['height']) != (clip.width, clip.height):
         raise RuntimeError('Разрешение результата отличается от выбранного профиля')
     if abs(result['duration_us'] / 1e6 - duration) > max(.15, 2 / clip.fps):
@@ -132,7 +145,8 @@ class Renderer:
             except OSError:
                 pass
 
-    def render(self, source, clip, metadata, destination, encoder='libx264', progress=lambda x:None, _proxy=False):
+    def render(self, source, clip, metadata, destination, encoder='libx264', progress=lambda x:None,
+               _proxy=False, *, log_path=None):
         if self.cancelled.is_set():
             raise Cancelled()
         if not _proxy:
@@ -143,11 +157,11 @@ class Renderer:
         if destination.exists():
             raise FileExistsError(f'Файл уже существует: {destination}')
         duration = (clip.end_us-clip.start_us)/1e6
-        check_space(destination.parent,duration,clip.width,clip.height)
+        check_space(destination.parent, duration, clip, metadata)
         if encoder == 'auto':
             encoder = choose_encoder()
         filters,audio = graph(clip,metadata)
-        args = [binary('ffmpeg'), '-hide_banner', '-nostdin', '-v', 'error']
+        args = [binary('ffmpeg'), '-nostdin', '-v', 'info', '-xerror', '-abort_on', 'empty_output']
         if clip.start_us:
             # Accurate input seeking decodes from the preceding keyframe and shifts every track together.
             args += ['-ss', f'{clip.start_us / 1e6:.6f}']
@@ -163,14 +177,18 @@ class Renderer:
         args += ['-c:v',encoder,'-pix_fmt',pixel_format,'-movflags','+faststart','-t',f'{duration:.6f}',
                  '-progress','pipe:1','-nostats','-n']
         return self._write_mp4(args, destination, duration, progress,
-                               lambda path: validate_export(path, clip, duration, audio))
+                               lambda result: validate_export(result, clip, duration, audio),
+                               strict_fps=True, log_path=log_path)
 
-    def _write_mp4(self, args, destination, duration, progress, validate):
+    def _write_mp4(self, args, destination, duration, progress, validate, *, strict_fps=False, log_path=None):
         attempt_dir = Path(tempfile.mkdtemp(prefix='.ai-shorts-render-', dir=destination.parent))
         temporary = attempt_dir / 'result.mp4'
         try:
-            self._encode([*args, str(temporary)], attempt_dir, duration, progress)
-            validate(temporary)
+            self._encode([*args, str(temporary)], attempt_dir, duration, progress, log_path)
+            if self.cancelled.is_set():
+                raise Cancelled()
+            metadata = validate_mp4_file(temporary, strict_fps=strict_fps, log_path=log_path)
+            validate(metadata)
             if self.cancelled.is_set():
                 raise Cancelled()
             # Atomic no-clobber publication on the same filesystem.
@@ -191,23 +209,27 @@ class Renderer:
                         raise
                     time.sleep(.05 * 2**attempt)
 
-    def _encode(self, args, attempt_dir, duration, progress):
-        # Close the child process log before removing the attempt directory.
-        with (attempt_dir / 'ffmpeg.log').open('x+b') as errors:
+    def _encode(self, args, attempt_dir, duration, progress, log_path):
+        with process_log(args, log_path if log_path is not None else attempt_dir / 'ffmpeg.log') as (errors, log_start):
             if self.cancelled.is_set():
                 raise Cancelled()
             process = subprocess.Popen(
-                args, stdout=subprocess.PIPE, stderr=errors, text=True, encoding='utf-8',
+                args, stdout=subprocess.PIPE, stderr=errors, text=True, encoding='utf-8', errors='replace',
                 creationflags=0x08000000 if os.name == 'nt' else 0,
             )
             self.process = process
             try:
                 if self.cancelled.is_set():
                     raise Cancelled()
+                last_space_check = time.monotonic()
                 for line in process.stdout:
                     if self.cancelled.is_set():
                         break
                     if line.startswith('out_time_us='):
+                        now = time.monotonic()
+                        if now - last_space_check >= 1:
+                            require_disk_space(attempt_dir, MIN_FREE_DURING_RENDER)
+                            last_space_check = now
                         try:
                             elapsed = int(line.split('=', 1)[1]) / 1e6
                         except ValueError:
@@ -215,15 +237,15 @@ class Renderer:
                         progress(min(.99, max(0, elapsed / duration)))
                 if self.cancelled.is_set():
                     raise Cancelled()
-                code = process.wait(timeout=5)
-                if self.cancelled.is_set():
-                    raise Cancelled()
-                if code:
-                    errors.seek(0)
-                    raise RuntimeError(errors.read().decode('utf-8', errors='replace')[-4000:])
+                process.wait()
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait()
                 process.stdout.close()
                 self.process = None
+                detail = finish_process_log(errors, log_start, process.returncode)
+            if self.cancelled.is_set():
+                raise Cancelled()
+            if process.returncode:
+                raise RuntimeError(f'FFmpeg не завершил запись MP4 (код {process.returncode}).\n{detail}'.strip())

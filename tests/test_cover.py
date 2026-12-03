@@ -16,10 +16,10 @@ from ai_shorts_studio.storage.project import Store
 from ai_shorts_studio.ui.cover import CoverDialog
 
 
-def make_video(path, width, height):
+def make_video(path, width, height, moving_seconds=1.8):
     size = f'{width}x{height}'
     run([binary('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i', f'color=black:s={size}:r=24:d=0.6',
-         '-f', 'lavfi', '-i', f'testsrc2=s={size}:r=24:d=1.8',
+         '-f', 'lavfi', '-i', f'testsrc2=s={size}:r=24:d={moving_seconds}',
          '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]', '-map', '[v]', '-c:v', 'libx264', str(path)])
 
 
@@ -82,11 +82,13 @@ def test_cover_editor_changes_frame_and_allows_removing_hook(tmp_path):
 def test_revise_cover_publishes_new_bundle_and_keeps_old_files(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     source = tmp_path / 'Исходник.mp4'
-    make_video(source, 160, 90)
+    make_video(source, 160, 90, moving_seconds=30)
     project_path = tmp_path / 'Проект.sqlite'
     export_folder = tmp_path / 'Нарезка'
-    clip = Clip('Клип', 250_000, 1_250_000, fps=24)
-    previous, = export_clips(project_path, source, probe(source), [clip], export_folder, Renderer(),
+    metadata = probe(source)
+    clip = Clip('Клип', 250_000, 30_250_000)
+    clip.use_source_size(metadata)
+    previous, = export_clips(project_path, source, metadata, [clip], export_folder, Renderer(),
                              lambda _: None, 'libx264', cover_hooks={clip.id: 'Первый вариант'})
     original_video = previous.video.read_bytes()
     original_cover = previous.cover.read_bytes()

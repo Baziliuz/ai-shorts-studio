@@ -2,6 +2,8 @@ from dataclasses import dataclass, field, asdict
 from copy import deepcopy
 from uuid import uuid4
 
+MIN_CLIP_DURATION_US = 30_000_000
+
 @dataclass
 class Rect:
     x: float = 0
@@ -60,6 +62,10 @@ class Clip:
                 r.validate()
         if any(not 0 <= float(v) <= 4 for v in self.audio.values()):
             raise ValueError("Громкость должна быть от 0 до 400%")
+
+    def validate_export_duration(self):
+        if self.end_us - self.start_us < MIN_CLIP_DURATION_US:
+            raise ValueError("Длительность клипа для экспорта должна быть не менее 30 секунд")
 
     @classmethod
     def load(cls, data):

@@ -7,7 +7,8 @@ import subprocess
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QTextLayout, QTextOption
 
-from ai_shorts_studio.media.probe import binary, probe
+from ai_shorts_studio.media.probe import binary, run_process, validate_mp4_file
+from ai_shorts_studio.media.render import MIB, require_disk_space
 
 
 HOOK_MAX_LENGTH = 96
@@ -18,23 +19,23 @@ def last_frame_us(metadata):
     return max(0, duration_us - math.ceil(1_000_000 / metadata['fps']))
 
 
-def read_frame(video_path, frame_us, *, preview_size=None):
+def read_frame(video_path, frame_us, *, preview_size=None, log_path=None):
     seconds, micros = divmod(frame_us, 1_000_000)
-    args = [binary('ffmpeg'), '-hide_banner', '-nostdin', '-v', 'error',
+    args = [binary('ffmpeg'), '-hide_banner', '-nostdin', '-v', 'info' if log_path is not None else 'error',
             '-ss', f'{seconds}.{micros:06d}', '-i', str(video_path),
-            '-map', '0:v:0', '-frames:v', '1']
+            '-map', '0:V:0', '-frames:v', '1']
     if preview_size is not None:
         args += ['-vf', f'scale={preview_size}:{preview_size}:force_original_aspect_ratio=decrease']
     args += ['-c:v', 'png', '-threads', '1', '-f', 'image2pipe', 'pipe:1']
     try:
-        result = subprocess.run(args, capture_output=True, timeout=15,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        result, detail = run_process(args, timeout=15, log_path=log_path)
     except subprocess.TimeoutExpired as error:
         raise RuntimeError('Не удалось извлечь кадр обложки за 15 секунд') from error
+    if result.returncode:
+        raise RuntimeError(f'Не удалось извлечь кадр обложки (код FFmpeg {result.returncode}).\n{detail}'.strip())
     image = QImage.fromData(result.stdout, 'PNG')
-    if result.returncode or image.isNull():
-        detail = result.stderr.decode('utf-8', errors='replace').strip()
-        raise RuntimeError('Не удалось извлечь кадр обложки' + (f'\n{detail[-1000:]}' if detail else ''))
+    if image.isNull():
+        raise RuntimeError('FFmpeg не вернул изображение для обложки')
     return image
 
 
@@ -58,13 +59,13 @@ def _frame_score(image):
             - 18 * clipped / count - .12 * abs(mean - 125))
 
 
-def _choose_frame(video_path, last_us, check_cancelled):
+def _choose_frame(video_path, last_us, check_cancelled, log_path):
     positions = dict.fromkeys(last_us * percent // 100 for percent in (50, 20, 80, 35, 65))
     best_us, best_score = 0, -math.inf
     for position in positions:
         check_cancelled()
         try:
-            image = read_frame(video_path, position, preview_size=240)
+            image = read_frame(video_path, position, preview_size=240, log_path=log_path)
         except RuntimeError:
             continue
         score = _frame_score(image)
@@ -138,17 +139,21 @@ def compose_cover(image, hook, channels=False):
     return result
 
 
-def render_cover(video_path, destination, *, hook='', channels=False, frame_us=None, metadata=None, check_cancelled=lambda: None):
+def render_cover(video_path, destination, *, hook='', channels=False, frame_us=None, metadata=None,
+                 check_cancelled=lambda: None, log_path=None):
     """Write a JPEG to a caller-owned staging path and return the clip-relative frame position."""
-    metadata = probe(video_path) if metadata is None else metadata
+    destination = Path(destination)
+    check_cancelled()
+    metadata = validate_mp4_file(video_path, log_path=log_path) if metadata is None else metadata
+    require_disk_space(destination.parent, max(4 * MIB, metadata['width'] * metadata['height'] * 3))
     last_us = last_frame_us(metadata)
     if frame_us is None:
-        frame_us = _choose_frame(video_path, last_us, check_cancelled)
+        frame_us = _choose_frame(video_path, last_us, check_cancelled, log_path)
     else:
         frame_us = min(last_us, max(0, frame_us))
     check_cancelled()
-    image = compose_cover(read_frame(video_path, frame_us), hook, channels)
+    image = compose_cover(read_frame(video_path, frame_us, log_path=log_path), hook, channels)
     check_cancelled()
-    if not image.save(str(Path(destination)), 'JPEG', 92):
+    if not image.save(str(destination), 'JPEG', 92):
         raise RuntimeError('Не удалось сохранить JPG-обложку')
     return frame_us
